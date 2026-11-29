@@ -1,0 +1,36 @@
+# ---- 游戏本体与密钥（绝不入库） ----
+*.nsp
+*.xci
+*.nca
+*.keys
+*.patched.bin
+
+# ---- 不可再分发的派生物 ----
+shared_fonts_data.h
+runtime_tables.h
+
+# ---- 构建产物 ----
+*.hap
+*.so
+*.log
+**/build/
+**/.build/
+**/.cxx/
+**/.hvigor/
+**/oh_modules/
+**/node_modules/
+.idea/
+local.properties
+
+# ---- 本地签名材料 ----
+*.p12
+*.p7b
+*.cer
+
+# ---- Python 缓存 ----
+*.pyc
+__pycache__/
+
+# ---- 本机工具与日志 ----
+.zcode/
+logs/

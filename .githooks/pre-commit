@@ -1,0 +1,25 @@
+#!/bin/sh
+# 公开合规门禁（pre-commit）：薄封装，规则唯一实现在 tools/check_public.py。
+# 原样转调其 --staged 入口并返回同一退出码；勿在本文件里添加任何规则。
+# 兼容 macOS 自带 bash 3.2（不使用 mapfile / 关联数组 / readarray）。
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+out=$(python3 "$root/tools/check_public.py" --staged 2>&1)
+rc=$?
+if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+fi
+if [ "$rc" -ne 0 ]; then
+    cat <<'HINT'
+--------------------------------------------------------------------
+pre-commit 已拦截：暂存区里有不能进入公开仓的内容（清单见上）。
+
+只提交其它文件：
+  git restore --staged -- <违规文件>      # 把违规文件移出暂存区
+  git commit -m "..."                     # 其余文件照常提交
+全树自查（提交任何内容前建议先跑一遍）：
+  python3 tools/check_public.py
+--------------------------------------------------------------------
+HINT
+fi
+exit "$rc"
