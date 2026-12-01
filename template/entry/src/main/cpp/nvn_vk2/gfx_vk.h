@@ -98,9 +98,16 @@ uint32_t vk_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryProperty
 void vk_init(void);   // once, from mtl_init or the first use
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory (AHardwareBuffer mapped over it) ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy, noncoherent; uint8_t *shadow, *baseline; uint64_t serial, base, end; int flags, synced, baseline_complete; uint64_t stamp, stamp0; const void *span; uint64_t boff; void *slab; uint32_t slot; uint16_t hot_streak, cold_check; } vkpool_t;   // boff: [lo, hi) is at this offset of buf (a slab slot; 0 otherwise); serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); baseline: last synchronized GPU-copy contents; baseline_complete: refreshed by a full completion merge, consumed by the next sync; synced, stamp, stamp0, span: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy, noncoherent; uint8_t *shadow, *baseline; uint64_t serial, base, end; int flags, synced, baseline_complete; uint64_t stamp, stamp0; const void *span; uint64_t boff; void *slab; uint32_t slot; uint16_t hot_streak, cold_check;
+    uint64_t last_bytes; uint32_t hot_copies, rp_on, rp_n; uint64_t rp_ld_g, rp_ld_h, rp_st_g, rp_st_h;   // DM_VK_POOLSTAT: bytes of the last sync, whole copies of a hot pool in the period; the read probe's windows so far and the pages faulted in them (read / written, guest / host code)
+    uint64_t gpu_uses, gpu_uses_stat;   // DM_VK_POOLSTAT: buffers of the pool given to the GPU since the last sync pass (vk_pool_use), and since the last listing
+} vkpool_t;   // boff: [lo, hi) is at this offset of buf (a slab slot; 0 otherwise); serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); baseline: last synchronized GPU-copy contents; baseline_complete: refreshed by a full completion merge, consumed by the next sync; synced, stamp, stamp0, span: a copied pool's incremental sync
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
+extern int g_pool_use_on;   // DM_VK_POOLSTAT asks for a listing: the buffers of the pools given to the GPU are counted
+// The GPU is given a buffer out of the pool (vk_buf_at; a constant or storage buffer's descriptor, also when a memoized set built with it is taken again; a dispatch's
+// indirect counts): counted for the next sync pass, for DM_VK_POOLSTAT's listing of the hot pools
+static inline void vk_pool_use(vkpool_t *p) { if (g_pool_use_on) __atomic_fetch_add(&p->gpu_uses, 1, __ATOMIC_RELAXED); }
 // Pools that could not be made zero-copy keep a GPU copy refreshed before each submission (vk_pools_sync, called from mtl_sub_begin)
 void vk_pools_sync(VkCommandBuffer cb);
 
@@ -149,6 +156,8 @@ struct vkimg {
     int gpu_w;                      // the GPU wrote it: an attachment, a storage image, a copy or clear destination (gfx_vk_exec.c); lin_copy keeps that until the CPU writes its storage
     uint64_t lin_stamp; const void *lin_span; const uint8_t *lin_mem; size_t lin_len;   // lin_copy: the storage watched since the GPU wrote it
     uint64_t lin_gen;               // linear textures: the upload command buffer (g_up_gen) that last copied it from its pool (vk_tex: lin_copy)
+    uint64_t lin_sum;               // DM_VK_LINSTAT=1: the sampled sum of its storage at its last linear copy (unchanged copies are counted)
+    uint64_t gmem;                  // keyed images: the guest address of their storage (DM_VK_POOLSTAT: the hot pools they lie in)
     uint64_t depth_sub;   // the submission (gfx_vk_exec.c g_set_epoch) whose passes last used it as their depth attachment
     uint64_t depth_cut;   // and the command buffer within it (gfx_vk_exec.c g_cuts)
     int fixed_fmt;   // created with a format list (DM_VK_UBWC): views only in its format or its sRGB twin

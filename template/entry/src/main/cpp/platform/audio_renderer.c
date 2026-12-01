@@ -7,6 +7,7 @@
 #include "audio_renderer.h"
 #include "audio_mixer.h"
 #include "audio_reverb.h"
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -63,6 +64,14 @@ static AudioRenderer *renderer_new(const AudrenParameter *p) {
     r->event = runtime_event_new();
     r->state = 1;   /* stopped */
     return r;
+}
+
+/* ---------- P0-2 wake-gap probes: max wall-clock gap between two beats of each clock (ns), reset on take ---------- */
+static _Atomic uint64_t g_aud_render_max_gap_ns, g_aud_req_max_gap_ns;
+/* Take-and-reset for the [audio-stat] reporter: hands out each clock's max beat gap since the last call. */
+void audio_gap_stats_take(uint64_t *render_max_ns, uint64_t *req_max_ns) {
+    if (render_max_ns) *render_max_ns = atomic_exchange_explicit(&g_aud_render_max_gap_ns, 0, memory_order_relaxed);
+    if (req_max_ns) *req_max_ns = atomic_exchange_explicit(&g_aud_req_max_gap_ns, 0, memory_order_relaxed);
 }
 
 /* ---------- RequestUpdate ---------- */
@@ -158,6 +167,12 @@ void audio_voices_prepare(AudioRenderer *r) {
 static uint32_t effect_out_bytes(const AudioRenderer *r) { return revision_number(r->revision) >= 9 ? 0x90u : 0x10u; }
 
 static void request_update(AudioRenderer *r, const uint8_t *input, uint64_t in_size, uint8_t *output, uint64_t out_size, uint64_t perf_size) {
+    { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);   /* P0-2: gap between request beats -> g_aud_req_max_gap_ns (reset by audio_gap_stats_take) */
+      static struct timespec req_last; static int req_have_last;
+      if (req_have_last) { uint64_t gap = (uint64_t)((t.tv_sec - req_last.tv_sec) * 1000000000LL + (t.tv_nsec - req_last.tv_nsec));
+          uint64_t prev = atomic_load_explicit(&g_aud_req_max_gap_ns, memory_order_relaxed);
+          while (gap > prev && !atomic_compare_exchange_weak_explicit(&g_aud_req_max_gap_ns, &prev, gap, memory_order_relaxed, memory_order_relaxed)) {} }
+      req_last = t; req_have_last = 1; }
     need(in_size >= sizeof(AudrenHeader), "update input too small");
     AudrenHeader h; memcpy(&h, input, sizeof h);
     need(h.total <= in_size, "update total size");
@@ -294,9 +309,11 @@ static void advance_voice(AudioRenderer *r, ServerVoice *v, double out_seconds) 
 }
 static void *render_thread(void *p) {
     AudioRenderer *r = p;
-    dm_host_helper_qos(QOS_CLASS_DEFAULT);   /* round20b：原直接设 INTERACTIVE（空桩期无效）改宿主辅助线程自设 default——别继承客体高类（donor dm_host_helper_qos） */
+    const char *qos_def = getenv("NX_AUDIO_QOS_DEFAULT");   /* P0-2：混音线程默认拉到 USER_INTERACTIVE 与 Guest/Replay 对等抢核；置 1 切回 default 做对照 */
+    dm_host_helper_qos((qos_def && atoi(qos_def) != 0) ? QOS_CLASS_DEFAULT : QOS_CLASS_USER_INTERACTIVE);
     const double frame = (double)r->param.sample_count / r->param.sample_rate;
     struct timespec next; clock_gettime(CLOCK_MONOTONIC, &next);
+    struct timespec last = next;   /* wake-gap probe: previous beat's stamp */
     while (__atomic_load_n(&r->running, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&r->lock);
         if (r->state == 0) {
@@ -318,9 +335,15 @@ static void *render_thread(void *p) {
         uint64_t ns = (uint64_t)(frame * 1e9);
         next.tv_nsec += (long)ns; while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
         struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+        { uint64_t gap_ns = (uint64_t)((now.tv_sec - last.tv_sec) * 1000000000LL + (now.tv_nsec - last.tv_nsec)); last = now;   /* P0-2: max wake gap, reset by audio_gap_stats_take */
+          uint64_t prev = atomic_load_explicit(&g_aud_render_max_gap_ns, memory_order_relaxed);
+          while (gap_ns > prev && !atomic_compare_exchange_weak_explicit(&g_aud_render_max_gap_ns, &prev, gap_ns, memory_order_relaxed, memory_order_relaxed)) {} }
         int64_t wait = (int64_t)(next.tv_sec - now.tv_sec) * 1000000000LL + (next.tv_nsec - now.tv_nsec);
-        if (wait > 0) { struct timespec d = {wait / 1000000000LL, wait % 1000000000LL}; nanosleep(&d, NULL); }
-        else if (wait < -100000000LL) next = now;   /* fell far behind (debugger, sleep): resynchronise */
+        if (wait > 0) {
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {}   /* 绝对时钟睡眠：信号打断后重试同一时刻，唤醒抖动不再逐拍累积漂移 */
+        } else if (wait < -25000000LL) {
+            next = now;   /* 落后超过 25 ms（5 块）直接重同步，防止卡顿恢复瞬间连续持 r->lock 追赶拖死 Guest RequestUpdate */
+        }
     }
     return NULL;
 }

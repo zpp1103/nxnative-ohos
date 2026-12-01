@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.22)
 project(game C CXX ASM)
 
+# DM_NATIVE_OPT（CMake 选项，默认 ON，2026-11-30 转正）：DevEco 的 debug 构建给本机代码加 -O0，且排在 cppFlags 之后；
+# 打开后在其后追加优化选项；-fno-strict-aliasing / -fwrapv 防 -O2 暴露指针别名与有符号溢出的未定义行为。
+# 关闭只改本机构建目录的 CMakeCache，不动仓库：
+#   cmake -DDM_NATIVE_OPT=OFF .     （在 entry/.cxx/default/default/debug/arm64-v8a 下）
+option(DM_NATIVE_OPT "Optimize the native code (-O2) on top of DevEco's debug flags" ON)
+if(DM_NATIVE_OPT)
+    add_compile_options(-O2 -fno-strict-aliasing -fwrapv)
+endif()
+
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)

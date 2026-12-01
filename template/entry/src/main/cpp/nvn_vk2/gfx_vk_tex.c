@@ -617,8 +617,20 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
         nvn_hm_del(&g_by_key, &ks[j]); img_drop(o); g_img_evicted++; }
 }
 static vkimg_t *vk_tex_(const tex_t *t);
-vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
-    vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
+extern __thread int g_prep_thread, g_prep_bad; void prep_bad(int reason);   // gfx_vk_exec.c (DM_VK_PREP): prep_bad marks the draw not preparable, with its reason (1 first use, 2 linear, 3 packaged, 4 view, 5 texel view)
+static int linear_storage(const tex_t *t);
+int vk_tex_linear(const tex_t *t) { return linear_storage(t); }   // DM_VK_PREP: the replay thread copies a linear texture from its pool when it takes the entry (prep_take)
+static int g_linstat = -1; static uint64_t g_lin_looks, g_lin_copies, g_lin_same;   // DM_VK_LINSTAT=1: linear lookups, the copies they record, and the copies that found the storage as it was (64 words sampled)
+uint32_t vk_tex_linear_in(uint64_t lo, uint64_t hi, uint64_t *bytes) {   // DM_VK_POOLSTAT: the keyed images of a pool that are linear (LINEAR or LINEAR_RENDER_TARGET): how many, and their bytes
+    uint32_t n = 0; *bytes = 0;
+    pthread_mutex_lock(&g_img_mu);
+    for (uint32_t i = 0; i < g_by_key.cap; i++) { const vkimg_t *im = g_by_key.vals[i];
+        if (!im || !(im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || im->gmem < lo || im->gmem >= hi) continue; n++; *bytes += (uint64_t)im->size; }
+    pthread_mutex_unlock(&g_img_mu);
+    return n; }
+void vk_lin_stat(uint64_t *looks, uint64_t *copies, uint64_t *same) { *looks = g_lin_looks; *copies = g_lin_copies; *same = g_lin_same; g_lin_looks = g_lin_copies = g_lin_same = 0; }
+vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on && !g_prep_thread) clock_gettime(CLOCK_MONOTONIC, &a);
+    vkimg_t *im = vk_tex_(t); if (g_prof_on && !g_prep_thread) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
 static vkimg_t *vk_tex_(const tex_t *t) {
     if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0)) return NULL;
     const vkfmt_t *f = vk_fmt(t->d.format);
@@ -636,13 +648,19 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     if (!im) {
         if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
         im = img_new(t, f); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
-        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
+        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; im->gmem = (uint64_t)(uintptr_t)t->mem; g_img_n++; g_img_bytes += t->L.size;
         if (keyed) { alias_link(im); m57a_pair(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
         // M55A：只读地把"谁和谁内存重叠、各自落在哪块 VkDeviceMemory 上"印出来（1024² 深度图 + 覆盖被测 offset 的图）
         if (keyed && vk_m55a_on()) { int64_t tg = m55a_target_off();
             if (((im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && im->w == 1024 && im->h == 1024) || (im->off <= tg && tg < im->off + im->size)) m55a_img_note(im); }
         if (keyed && (vk_m56a_mode() & 2)) m56a_img_note(im);   // M56A bit1：目标区间 + 1024² 深度图创建探针
     }
+    if (g_prep_thread) {   // DM_VK_PREP: a lookup only. A texture's first use (an upload, a layout prepare, its pages' protection: the replay thread's command buffers and lists) and a re-upload its pages call for are the replay's, at the draw that draws it. A linear texture used before is taken: its copy from the pool (lin_copy, an upload command buffer) the replay thread records when it takes the entry (prep_take, gfx_vk_exec.c)
+        uint64_t now = nvn_dirty_now();
+        int ready = __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) && !(t->mem && packaged_tex(t) && (!im->packaged || (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp))));
+        pthread_mutex_unlock(&g_img_mu);
+        if (!ready) { prep_bad(!__atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? 1 : 3); return NULL; }
+        return im; }
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
@@ -748,11 +766,18 @@ static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // 1 = th
     if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)stride * (im->h - 1) + (uint64_t)im->w * f->bpb, &b, &o) || o % f->bpb) return 0;
     // the GPU wrote it (a clear, a copy, a storage write): it holds that until the CPU writes its storage again, which its pages, set read-only, tell
     size_t len = stride * (im->h - 1) + (size_t)im->w * f->bpb;
+    if (g_linstat < 0) { const char *e = getenv("DM_VK_LINSTAT"); g_linstat = e && atoi(e); }
+    if (g_linstat) g_lin_looks++;
     if (im->gpu_w && !im->lin_mem) { nvn_dirty_protect(t->mem, len); im->lin_stamp = nvn_dirty_now(); im->lin_span = nvn_dirty_span(t->mem, len); im->lin_mem = t->mem; im->lin_len = len; return 1; }
     if (im->gpu_w) { if (!nvn_dirty_since_span(im->lin_span, t->mem, len, im->lin_stamp)) return 1; nvn_dirty_release(im->lin_mem, im->lin_len); im->lin_mem = NULL; im->gpu_w = 0; im->lin_gen = 0; }
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->lin_gen == g_up_gen) return 1;
     im->lin_gen = g_up_gen;
+    if (g_linstat) {   // the copy recorded, and whether the storage is as at the last one (64 words sampled over it)
+        g_lin_copies++;
+        const uint64_t *w = (const uint64_t *)(const void *)t->mem; size_t n = len / 8, step = n / 64 ? n / 64 : 1; uint64_t sum = 0;
+        for (size_t i = 0; i < 64 && i * step < n; i++) sum += w[i * step] * (2 * i + 1);
+        if (sum == im->lin_sum) g_lin_same++; im->lin_sum = sum; }
     vk_img_barrier_all(cb);   // after the reads of earlier submissions
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     VkBufferImageCopy r = {o, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
@@ -860,7 +885,7 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
 VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt) {
     vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
-    if (as_attachment) { im->wseq = ++g_wseq; im->gpu_w = 1; } else if (im->novl) alias_check(im);
+    if (as_attachment) { im->wseq = ++g_wseq; im->gpu_w = 1; } else if (im->novl && !g_prep_thread) alias_check(im);
     vk_watch(im, as_attachment ? "attachment" : "sampled or image");
     if (!as_attachment) { void vk_texdump_note(vkimg_t *im); vk_texdump_note(im); }
     const vkfmt_t *f = vk_fmt(vw && vw->set_format ? vw->format : t->d.format); if (!f) f = vk_fmt(t->d.format);
@@ -919,6 +944,13 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     // image allows it: its format list (fixed_fmt) names it, else the image is MUTABLE_FORMAT
     if (vfmt && !as_attachment && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (!im->fixed_fmt || vfmt == im->fmt_cls[0] || vfmt == im->fmt_cls[1])) { fmt = vfmt; swz = (VkComponentMapping){0}; }
     if (im->fixed_fmt && fmt != im->fmt && fmt != srgb_twin(im->fmt) && fmt != im->fmt_cls[0] && fmt != im->fmt_cls[1]) { fmt = im->fmt; static int n; if (n++ < 8) VKLOG("[RED] view format %d of a format-listed image (%d, DM_VK_UBWC): the image's own used", f->vk, im->fmt); }
+    if (g_prep_thread) {   // DM_VK_PREP: a lookup only. A view made yet is taken; one not made yet is the replay thread's to make at the draw that draws it (the entry is refused: g_prep_bad)
+        pthread_mutex_lock(&g_view_mu); VkImageView found = VK_NULL_HANDLE;
+        for (vview *v = nvn_hm_get(&g_views, &im); v; v = v->next)
+            if (v->type == type && v->fmt == fmt && v->lv0 == lv0 && v->nlv == nlv && v->ly0 == ly0 && v->nly == nly && v->aspect == aspect && v->attach == (as_attachment != 0) && !memcmp(&v->swz, &swz, sizeof swz)) { found = v->v; break; }
+        pthread_mutex_unlock(&g_view_mu);
+        if (!found) prep_bad(4); else { vk_view_fmt = fmt; vk_view_layers = nly; }
+        return found; }
     pthread_mutex_lock(&g_view_mu);
     vview *head = nvn_hm_get(&g_views, &im);
     for (vview *v = head; v; v = v->next)
@@ -1159,9 +1191,11 @@ VkBufferView vk_tbuf_view(const tex_t *t, int storage) {
     // alone, the view over the old buffer was handed out again and shaders read and wrote freed memory, which the kernel gives to newer buffers (Xenoblade Chronicles 3: the
     // allocator kept inside one of its memory pools had its tree bins overwritten during the opening movie, and malloc crashed at the next scene)
     vkpool_t *pl = t->mem ? vk_pool_of((uint64_t)(uintptr_t)t->mem, 1) : NULL;
+    if (pl) vk_pool_use(pl);   // DM_VK_POOLSTAT: the view (made below or found in the cache) is over the pool's buffer
     tbkey k = {(uint64_t)(uintptr_t)t->mem, pl ? pl->serial : 0, (uint32_t)t->d.format, t->d.width};
     pthread_mutex_lock(&g_tbuf_mu);
     VkBufferView v = nvn_hm_get(&g_tbuf_cache, &k);
+    if (!v && g_prep_thread) { pthread_mutex_unlock(&g_tbuf_mu); prep_bad(5); return VK_NULL_HANDLE; }   // DM_VK_PREP: a lookup only (as vk_tex_view_as below)
     if (!v) {
         const vkfmt_t *f = vk_fmt(t->d.format); VkBuffer b; VkDeviceSize off = 0;
         uint32_t al = (uint32_t)V.props.limits.minTexelBufferOffsetAlignment;

@@ -163,22 +163,28 @@ int proc_pidinfo(int pid, int flavor, unsigned long long arg, void *buffer, int 
     (void)pid; (void)flavor; (void)arg; (void)buffer; (void)buffersize; return 0;
 }
 
-// ---------- AudioUnit / AudioComponent：虚拟默认输出设备（round7 实装，真模拟语义） ----------
+// ---------- AudioUnit / AudioComponent：虚拟默认输出设备（round7 实装；P0-1 改 HAL 回调直驱，2026-11-29） ----------
 /* 语义：AudioComponentFindNext 对 kAudioUnitType_Output 返回哨兵组件（=设备表枚举到默认输出设备）；
    AudioComponentInstanceNew 分配实例；AudioUnitSetProperty 记录 StreamFormat（audio_mixer.c:148 的
-   48kHz float 立体声）与 SetRenderCallback（:149 存 {pull,mixer}）；AudioOutputUnitStart 起 host 线程
-   每 512/rate 秒（48k≈10.67ms）以 512 帧立体声调存的回调——这就是虚拟声卡时钟：callback frames
-   心跳、prefill/underrun/主环形缓冲全部真活（pull 在 !playing/prefill/underrun 时本就 memset 静音帧，
-   audio_mixer.c:117/:123/:135，静音走既有路径；audio_mixer.c 设备路径零改动，unit_ok :155 自然置位）。
-   出口两条：有音频 HAL 的设备把帧送 OH_AudioRenderer（NDK libohaudio）——API20 SDK 无 push 式
-   OH_AudioRenderer_Write、只有回调式写端，故 ticker 产帧入二级小环（单生产单消费原子索引，与主环
-   同法）、HAL 写回调消费，饥饿喂零（声卡侧静音，不动 mixer 侧计量）；模拟器/无 HAL 丢弃（null sink）。
-   设备时钟独立于游戏线程、宁可静音不欠采样，与 Ryujinx SoundIoDevice / SDL audio device 同构。 */
+   48kHz float 立体声）与 SetRenderCallback（:149 存 {pull,mixer}）。设备时钟两态：
+   真机 = OH_AudioRenderer（NDK libohaudio；API20 无 push 式 Write、只有回调写端）按真实采样拍直调
+   au_hal_write——audioData 包成 AudioBufferList 直接拉 pull（=audio_mixer.c:109），无 ticker/二级环
+   中转（旧「ticker 晚醒丢周期 + 双墙钟失步 + FAST 容错窄」即断续根因 A，方案 §2.2/§3 P0-1）；
+   延迟模式默认 NORMAL、env NX_AUDIO_FAST=1 才 FAST；Start 顺序 running=1 → OH_AudioRenderer_Start，
+   Stop 顺序 running=0 → Stop → 自旋等 in_cb 归零 → Release（防在途回调 use-after-free）；HAL 错误
+   经 SetRendererErrorCallback 落日志，au_hal_stat 供统计埋点读 hal_cb_count/hal_last_frames。
+   回退 = 无音频 HAL（模拟器/headless）或起流失败：仍起 au_ticker 线程当 null sink 心跳，帧入
+   sink_ring 即丢（au_sink_push !renderer 早退），mixer 侧计量不受影响；pull 在 !playing/prefill/
+   underrun 时本就 memset 静音帧（audio_mixer.c:117/:123/:135），静音走既有路径，audio_mixer.c
+   设备路径零改动，unit_ok :155 自然置位。设备时钟独立于游戏线程、宁可静音不欠采样，
+   与 Ryujinx SoundIoDevice / SDL audio device 同构。 */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <sched.h>
 #include <ohaudio/native_audiostreambuilder.h>
 int pthread_setname_np(pthread_t, const char *);   /* musl _GNU_SOURCE 接口，显式原型防隐式 int（同下方 pthread_getattr_np 注） */
+extern void vk_boot_logf(const char *fmt, ...) __attribute__((weak));   /* vk_boot.c 取证通道；weak+调前判空：x86_64 壳层目标不编 vk_boot.c（同 loader.c:743 写法） */
 
 struct OpaqueAudioComponent { unsigned present; };   /* 哨兵组件：默认输出设备存在 */
 static struct OpaqueAudioComponent au_default_output = {1};
@@ -190,7 +196,9 @@ struct OpaqueAudioComponentInstance {
     pthread_t thread; _Atomic int running; int started;
     OH_AudioStreamBuilder *builder; OH_AudioRenderer *renderer;
     _Atomic uint64_t srd, swr; float sink_ring[AU_SINK_FRAMES * 2];
+    _Atomic int in_cb; _Atomic uint64_t hal_cb_count; _Atomic uint32_t hal_last_frames;   /* P0-1：Stop 自旋栅栏 + HAL 回调统计（au_hal_stat 读） */
 };
+static struct OpaqueAudioComponentInstance *au_stat_inst;   /* au_hal_stat 观测的当前实例（audio_mixer 只建一个输出 unit） */
 AudioComponent AudioComponentFindNext(AudioComponent inRef, const AudioComponentDescription *desc) {
     (void)inRef;
     if (desc && desc->componentType == kAudioUnitType_Output) return &au_default_output;
@@ -200,11 +208,13 @@ OSStatus AudioComponentInstanceNew(AudioComponent comp, AudioComponentInstance *
     if (!comp || !out) return kAudioComponentErr_InstanceInvalidated;
     *out = calloc(1, sizeof(struct OpaqueAudioComponentInstance));
     if (!*out) return kAudioComponentErr_InstanceInvalidated;
+    au_stat_inst = *out;
     return noErr;
 }
 OSStatus AudioComponentInstanceDispose(AudioComponentInstance inst) {
     if (!inst) return 0;
     AudioOutputUnitStop(inst);
+    if (au_stat_inst == inst) au_stat_inst = NULL;   /* 防 au_hal_stat 读已释放内存 */
     free(inst);
     return 0;
 }
@@ -229,7 +239,7 @@ OSStatus AudioUnitGetProperty(AudioComponentInstance inst, unsigned int propID, 
     if (dataSize) *dataSize = 0;
     return kAudioUnitErr_InvalidProperty;
 }
-/* ticker → 二级环 → HAL 写回调（null sink 即直接丢弃，mixer 侧计量不受影响） */
+/* ticker → 二级环（P0-1 起仅 null-sink 回退路径跑 ticker；真机 HAL 直驱 pull 不经此环）；无 renderer 时帧直接丢弃，mixer 侧计量不受影响 */
 static void au_sink_push(struct OpaqueAudioComponentInstance *u, const float *lr, UInt32 frames) {
     if (!u->renderer) return;   /* 模拟器/无 HAL：null sink */
     uint64_t wr = atomic_load_explicit(&u->swr, memory_order_relaxed);
@@ -238,43 +248,59 @@ static void au_sink_push(struct OpaqueAudioComponentInstance *u, const float *lr
     for (UInt32 i = 0; i < frames; i++) { uint64_t k = (wr + i) % AU_SINK_FRAMES; u->sink_ring[2 * k] = lr[2 * i]; u->sink_ring[2 * k + 1] = lr[2 * i + 1]; }
     atomic_store_explicit(&u->swr, wr + frames, memory_order_release);
 }
+/* P0-1：HAL 写回调直驱 pull——audioData 包成 AudioBufferList 直接调 audio_mixer 的 pull（audio_mixer.c:149），
+   HAL 真实采样拍即虚拟声卡时钟；不再经 sink_ring 中转（旧三级异步缓冲 = 方案 §2.2 根因 A） */
 static OH_AudioData_Callback_Result au_hal_write(OH_AudioRenderer *renderer, void *userData,
                                                  void *audioData, int32_t audioDataSize) {
     (void)renderer;
     struct OpaqueAudioComponentInstance *u = userData;
-    float *out = audioData;
     if (!u || audioDataSize <= 0 || audioDataSize % (int32_t)(2 * sizeof(float))) {
-        memset(audioData, 0, audioDataSize > 0 ? (size_t)audioDataSize : 0);
+        if (audioData && audioDataSize > 0) memset(audioData, 0, (size_t)audioDataSize);
         return AUDIO_DATA_CALLBACK_RESULT_INVALID;
     }
-    int32_t frames = audioDataSize / (int32_t)(2 * sizeof(float));
-    uint64_t rd = atomic_load_explicit(&u->srd, memory_order_acquire);
-    uint64_t wr = atomic_load_explicit(&u->swr, memory_order_acquire);
-    uint64_t have = wr - rd, n = (uint64_t)frames < have ? (uint64_t)frames : have;
-    for (uint64_t i = 0; i < n; i++) { uint64_t k = (rd + i) % AU_SINK_FRAMES; out[2 * i] = u->sink_ring[2 * k]; out[2 * i + 1] = u->sink_ring[2 * k + 1]; }
-    if (n < (uint64_t)frames) memset(out + 2 * n, 0, (size_t)(frames - n) * 2 * sizeof(float));   /* 二级环饥饿：声卡侧静音 */
-    atomic_store_explicit(&u->srd, rd + n, memory_order_release);
+    atomic_fetch_add_explicit(&u->in_cb, 1, memory_order_acq_rel);
+    if (!atomic_load_explicit(&u->running, memory_order_acquire)) {
+        memset(audioData, 0, (size_t)audioDataSize);   /* 已判停机：填零速离，不等 Stop 的自旋 */
+        atomic_fetch_sub_explicit(&u->in_cb, 1, memory_order_release);
+        return AUDIO_DATA_CALLBACK_RESULT_VALID;
+    }
+    UInt32 frames = (UInt32)(audioDataSize / (int32_t)(2 * sizeof(float)));
+    atomic_fetch_add_explicit(&u->hal_cb_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&u->hal_last_frames, frames, memory_order_relaxed);
+    AudioBufferList io = {1, {{2, (UInt32)audioDataSize, audioData}, {0, 0, NULL}}};
+    AudioTimeStamp ts = {0};
+    AudioUnitRenderActionFlags flags = 0;
+    AURenderCb fn = (AURenderCb)u->cb.input;
+    if (!fn || fn(u->cb.proc, &flags, &ts, 0, frames, &io) != noErr) memset(audioData, 0, (size_t)audioDataSize);   /* pull 缺席/失败：声卡侧静音 */
+    atomic_fetch_sub_explicit(&u->in_cb, 1, memory_order_release);
     return AUDIO_DATA_CALLBACK_RESULT_VALID;
+}
+static void au_hal_error(OH_AudioRenderer *renderer, void *userData, OH_AudioStream_Result err) {
+    (void)renderer; (void)userData;
+    fprintf(stderr, "[ohos-audio] renderer error %d\n", (int)err);
+    if (vk_boot_logf) vk_boot_logf("[ohos-audio] renderer error %d", (int)err);
 }
 static void au_sink_open(struct OpaqueAudioComponentInstance *u) {
     OH_AudioStreamBuilder *b = NULL;
     if (OH_AudioStreamBuilder_Create(&b, AUDIOSTREAM_TYPE_RENDERER) != AUDIOSTREAM_SUCCESS || !b) goto none;
     int32_t rate = u->fmt.mSampleRate > 0 ? (int32_t)(u->fmt.mSampleRate + 0.5) : 48000;
+    const char *fast_env = getenv("NX_AUDIO_FAST");
+    int use_fast = fast_env && atoi(fast_env) != 0;
     OH_AudioStreamBuilder_SetSamplingRate(b, rate);
     OH_AudioStreamBuilder_SetChannelCount(b, 2);   /* 主环/pull 固定立体声（audio_mixer.c:148） */
     OH_AudioStreamBuilder_SetSampleFormat(b, AUDIOSTREAM_SAMPLE_F32LE);
-    OH_AudioStreamBuilder_SetLatencyMode(b, AUDIOSTREAM_LATENCY_MODE_FAST);
+    OH_AudioStreamBuilder_SetLatencyMode(b, use_fast ? AUDIOSTREAM_LATENCY_MODE_FAST : AUDIOSTREAM_LATENCY_MODE_NORMAL);   /* P0-1：默认 NORMAL（FAST 容错窄），NX_AUDIO_FAST=1 才回切做对照 */
     OH_AudioStreamBuilder_SetRendererInfo(b, AUDIOSTREAM_USAGE_GAME);
     if (OH_AudioStreamBuilder_SetRendererWriteDataCallback(b, au_hal_write, u) != AUDIOSTREAM_SUCCESS) { OH_AudioStreamBuilder_Destroy(b); goto none; }
+    OH_AudioStreamBuilder_SetRendererErrorCallback(b, au_hal_error, u);
     OH_AudioRenderer *r = NULL;
-    if (OH_AudioStreamBuilder_GenerateRenderer(b, &r) == AUDIOSTREAM_SUCCESS && r &&
-        OH_AudioRenderer_Start(r) == AUDIOSTREAM_SUCCESS) {
-        u->builder = b; u->renderer = r;
-        fprintf(stderr, "[ohos-audio] OHAudio renderer %d Hz stereo (game/fast)\n", rate);
-        return;
+    if (OH_AudioStreamBuilder_GenerateRenderer(b, &r) != AUDIOSTREAM_SUCCESS || !r) {
+        if (r) OH_AudioRenderer_Release(r);
+        OH_AudioStreamBuilder_Destroy(b);
+        goto none;
     }
-    if (r) OH_AudioRenderer_Release(r);
-    OH_AudioStreamBuilder_Destroy(b);
+    u->builder = b; u->renderer = r;   /* Start 不在此处：AudioOutputUnitStart 先置 running=1 再起流（P0-1 回调安全） */
+    return;
 none:
     fprintf(stderr, "[ohos-audio] no OHAudio output: null sink (emulator / no audio HAL)\n");
 }
@@ -312,8 +338,19 @@ OSStatus AudioOutputUnitStart(AudioComponentInstance inst) {
     if (!u) return kAudioUnitErr_InvalidProperty;
     if (u->started) return noErr;
     au_sink_open(u);
-    atomic_store_explicit(&u->running, 1, memory_order_release);
-    if (pthread_create(&u->thread, NULL, au_ticker, u)) {
+    atomic_store_explicit(&u->running, 1, memory_order_release);   /* 先置 running 再 Start：开流首拍不被误判停机填零（P0-1） */
+    if (u->renderer && OH_AudioRenderer_Start(u->renderer) != AUDIOSTREAM_SUCCESS) {
+        fprintf(stderr, "[ohos-audio] renderer start failed: null sink (emulator / no audio HAL)\n");
+        OH_AudioRenderer_Release(u->renderer); u->renderer = NULL;
+        if (u->builder) { OH_AudioStreamBuilder_Destroy(u->builder); u->builder = NULL; }
+    }
+    if (u->renderer) {   /* 真机：HAL 回调即时钟，不再起 au_ticker 线程（P0-1） */
+        int32_t rate = u->fmt.mSampleRate > 0 ? (int32_t)(u->fmt.mSampleRate + 0.5) : 48000;
+        const char *fast_env = getenv("NX_AUDIO_FAST");
+        const char *mode = (fast_env && atoi(fast_env) != 0) ? "game/fast" : "game/normal";
+        fprintf(stderr, "[ohos-audio] OHAudio renderer %d Hz stereo (%s)\n", rate, mode);
+        if (vk_boot_logf) vk_boot_logf("[ohos-audio] OHAudio renderer %d Hz stereo (%s)", rate, mode);
+    } else if (pthread_create(&u->thread, NULL, au_ticker, u)) {   /* 回退：null sink 心跳线程（模拟器/headless/起流失败） */
         atomic_store_explicit(&u->running, 0, memory_order_release);
         return kAudioUnitErr_InvalidProperty;
     }
@@ -325,12 +362,21 @@ OSStatus AudioOutputUnitStop(AudioComponentInstance inst) {
     if (!u) return kAudioUnitErr_InvalidProperty;
     if (u->started) {
         atomic_store_explicit(&u->running, 0, memory_order_release);
-        pthread_join(u->thread, NULL);   /* 周期 ~10.67ms，join 快 */
+        if (!u->renderer) pthread_join(u->thread, NULL);   /* null-sink ticker：join 收线程；真机路径无线程（P0-1） */
         u->started = 0;
     }
-    if (u->renderer) { OH_AudioRenderer_Stop(u->renderer); OH_AudioRenderer_Release(u->renderer); u->renderer = NULL; }
+    if (u->renderer) {
+        OH_AudioRenderer_Stop(u->renderer);
+        while (atomic_load_explicit(&u->in_cb, memory_order_acquire) > 0) sched_yield();   /* 等在途 HAL 回调退出再 Release，防 use-after-free（P0-1） */
+        OH_AudioRenderer_Release(u->renderer); u->renderer = NULL;
+    }
     if (u->builder) { OH_AudioStreamBuilder_Destroy(u->builder); u->builder = NULL; }
     return 0;
+}
+void au_hal_stat(uint64_t *cb_count, uint32_t *last_frames) {   /* P1-2 统计埋点读数；无实例/无渲染器两值自然为 0（au_hal_write 只在有 renderer 时被调） */
+    struct OpaqueAudioComponentInstance *u = au_stat_inst;
+    if (cb_count) *cb_count = u ? atomic_load_explicit(&u->hal_cb_count, memory_order_relaxed) : 0;
+    if (last_frames) *last_frames = u ? atomic_load_explicit(&u->hal_last_frames, memory_order_relaxed) : 0;
 }
 
 // ---------- 二次收口：前端交互层与 NVN 纹理工具的桩（周末实装） ----------

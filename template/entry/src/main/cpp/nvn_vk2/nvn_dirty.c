@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <sched.h>
+#ifdef __MUSL__
+#include <ucontext.h>
+#endif
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -31,7 +34,9 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // last: the highest generation of any page of the range (a check of a range nothing was written in since its stamp scans no page)
 // nmp: this module's mprotect calls on the range since it was registered or defragmented (nvn_dirty_defrag)
 // prep: when the host last made pages of the range writable for a write of its own (prep_write; mach time)
-typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint32_t *span; size_t cap; _Atomic int live; _Atomic uint32_t nmp; _Atomic uint64_t prep; _Atomic uint64_t last; } range_t;
+typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint32_t *span; size_t cap; _Atomic int live; _Atomic uint32_t nmp; _Atomic uint64_t prep; _Atomic uint64_t last;
+    _Atomic uint32_t rp_ld_g, rp_ld_h, rp_st_g, rp_st_h;   // the read probe (below): faults on the range's pages, by access and by whose code (guest / host)
+} range_t;
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
 static _Atomic int g_nr;
@@ -98,6 +103,19 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
     }
 }
 static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t *count);
+// The read probe of the copied pools (gfx_vk_core.c, DM_VK_POOLSTAT): for the time of one submission the pages of a pool are PROT_NONE, and every fault on such a page
+// is counted here by the access and by whose code it is in; the page is then let through as a write's is. musl's mcontext has no ESR, so the faulting instruction is read:
+// bit 22 is 1 for a load in the load / store encodings but the literal one (a CAS or an atomic-add reads too and counts as a store). The guest's code lies below 2^39
+static _Atomic int g_rp_on;
+#ifdef __MUSL__
+static inline void rp_note(range_t *r, void *uc) {
+    if (!atomic_load_explicit(&g_rp_on, memory_order_relaxed)) return;
+    ucontext_t *u = uc; uintptr_t pc = (uintptr_t)u->uc_mcontext.pc; uint32_t insn = *(const uint32_t *)pc; int guest = pc < (1ull << 39);
+    atomic_fetch_add(((insn >> 22) & 1) ? (guest ? &r->rp_ld_g : &r->rp_ld_h) : (guest ? &r->rp_st_g : &r->rp_st_h), 1);
+}
+#else
+static inline void rp_note(range_t *r, void *uc) { (void)r; (void)uc; }
+#endif
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
@@ -107,6 +125,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
         range_t *r = rg(t_last);
         if (live_at(t_last) && a >= r->base + g_pg && a + g_pg <= r->end) {
             uintptr_t pg = (a - r->base) >> g_shift; uint32_t sp = atomic_load(&r->span[pg]);
+            rp_note(r, uc);
             ours = release_page(r, pg, &g_faults);
             if (sp) { uintptr_t q = sp - 1; while (q < r->cap && q < ((r->end - r->base) >> g_shift) && atomic_load(&r->span[q]) == sp) q++; if (q > sp - 1) release_pages(r, sp - 1, q - 1, &g_faults); }
             return ours;
@@ -116,6 +135,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
         range_t *r = rg(i); if (!live_at(i) || a < r->base || a >= r->end) continue;
         t_last = i;
         uintptr_t pg = (a - r->base) >> g_shift; uint32_t sp = atomic_load(&r->span[pg]);
+        rp_note(r, uc);
         ours |= release_page(r, pg, &g_faults);
         // The rest of the storage the same protect call covered goes with it: the texture is uploaded again after any write into it, so this costs no upload, and the
         // game's writes into it fault once instead of once a page. Released a page at a time, a texture written at every other page left its storage in alternating
@@ -245,6 +265,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen); memset((void *)r->span, 0, np * sizeof *r->span);
     }
     r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; atomic_store(&r->nmp, 0); atomic_store(&r->prep, 0); atomic_store(&r->last, 0);
+    atomic_store(&r->rp_ld_g, 0); atomic_store(&r->rp_ld_h, 0); atomic_store(&r->rp_st_g, 0); atomic_store(&r->rp_st_h, 0);
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
@@ -276,6 +297,26 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         if (took && !open) { run = i; open = 1; }
         if (!took && open) { atomic_fetch_add(&r->nmp, 1); mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) { atomic_store(&r->span[k], (uint32_t)p + 1); atomic_store(&r->state[k], PG_PROT); } open = 0; }
     }
+}
+// The read probe: as nvn_dirty_protect, with PROT_NONE and without a span (a fault lets its page through alone, so every page touched counts once). The window is
+// closed by nvn_dirty_probe_end; a pool's pages are made writable again by nvn_dirty_release, then their counts are read (probe_stats)
+void nvn_dirty_probe_none(const void *span, const void *addr, size_t len) {
+    range_t *r = len ? (range_t *)span : NULL; uintptr_t a0 = (uintptr_t)addr;
+    if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a0 < r->base || a0 + len > r->end) return;
+    atomic_store(&g_rp_on, 1);
+    uintptr_t a = a0, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift, run = 0; int open = 0;
+    for (uintptr_t i = p; i <= q + 1; i++) {
+        uint8_t st = PG_NONE;
+        int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
+        if (took && !open) { run = i; open = 1; }
+        if (!took && open) { atomic_fetch_add(&r->nmp, 1); mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_NONE); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
+    }
+}
+void nvn_dirty_probe_end(void) { atomic_store(&g_rp_on, 0); }
+void nvn_dirty_probe_stats(const void *span, const void *addr, size_t len, uint32_t out[4]) {
+    range_t *r = (range_t *)span; out[0] = out[1] = out[2] = out[3] = 0;
+    if (!r || !atomic_load_explicit(&r->live, memory_order_acquire)) return;
+    out[0] = atomic_exchange(&r->rp_ld_g, 0); out[1] = atomic_exchange(&r->rp_ld_h, 0); out[2] = atomic_exchange(&r->rp_st_g, 0); out[3] = atomic_exchange(&r->rp_st_h, 0);
 }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp) {

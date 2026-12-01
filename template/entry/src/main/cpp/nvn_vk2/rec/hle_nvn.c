@@ -1368,6 +1368,7 @@ static void submit_now(NVNqueue *q, int n, const NVNcommandHandle *h) {
     mtl_sub_begin(); ft_del_drain();
     nvn_ft_poll();
     mtl_sub_index((const uint64_t *)h, n);
+    { extern void vk_prep_start(const uint64_t *h, int n); vk_prep_start(h, n); }   // DM_VK_PREP: a second thread builds the draws' descriptor sets ahead of the replay
     for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
     mtl_exec_rest(NULL, 0);
     { extern void m47a_submit_end(void); m47a_submit_end(); }      /* M47A：候选 RT 拷进 host-visible ring（随本提交上 GPU） */

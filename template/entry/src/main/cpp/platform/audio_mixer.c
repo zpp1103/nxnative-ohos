@@ -38,14 +38,14 @@ typedef struct Mixer {
     SplitInfo *split; int nsplit; SplitDest *dest; int ndest;
     AudioComponentInstance unit; int unit_ok;
     float ring[RING_FRAMES * 2]; _Atomic uint64_t wr, rd, underruns, overruns;
-    _Atomic int playing; int ready; _Atomic uint64_t missing_frames;
+    _Atomic int playing; int ready, resume_mode, fade_in; _Atomic uint64_t missing_frames;
     _Atomic uint64_t flush_until; _Atomic unsigned stop_epoch; unsigned callback_epoch;
     _Atomic uint64_t callback_frames,callback_nonzero;
     EffectState *effect; int *effect_order; unsigned effect_reported;
     uint64_t *sink_address; uint32_t *sink_size, *sink_offset, *sink_old, *sink_written;
     unsigned reported;                             /* one-time reports */
     float voice_scratch[6][MAX_FRAME],filter_scratch[MAX_FRAME],output_scratch[MAX_FRAME*2];
-    double level_sum,level_peak;uint64_t level_count,level_frames;
+    double level_sum,level_peak;uint64_t level_count,level_frames,underruns_prev,overruns_prev,missing_prev;   /* P1-2: [audio-stat] 上次累计值，增量=本次-上次 */
     FILE *capture;float *capture_buf;uint64_t capture_frames,capture_limit,capture_skip;
     pthread_t capture_thread;pthread_mutex_t capture_lock;pthread_cond_t capture_cond;
     int capture_started,capture_done,capture_closing,capture_worker;
@@ -85,14 +85,15 @@ static void capture_copy(Mixer *m,const float *lr,int frames) {
 }
 
 /* ---------- CoreAudio output ---------- */
-/* How much audio the output waits for before it starts, and again after an underrun: TOTK_AUDIO_PREFILL_MS, rounded up
-   to whole 5-ms render blocks (the renderer's period), default 20 ms = four blocks (the user, 2026-10-18 evening; it was
-   40 ms that morning, and ten sessions at 0 / 20 / 40 ms had no underrun). The sound runs that much behind the picture.
-   With the 512-frame (10.7 ms) device buffer, 20 ms leaves about 10 ms for a stall of the mixing thread (40 ms left about
-   30 ms); 0 starts as soon as one device buffer is there.
+/* How much audio the output waits for before it starts: TOTK_AUDIO_PREFILL_MS, rounded up
+   to whole 5-ms render blocks (the renderer's period), default 50 ms = ten blocks (P1-1, 2026-11-29; it was
+   20 ms = four blocks from 2026-10-18 evening, and 40 ms that morning — ten sessions at 0 / 20 / 40 ms had no underrun).
+   After an underrun the ring comes back after only resume_prefill (max(device frames, four render blocks), ~20 ms) and
+   fades in over the first 64 frames (see pull). The sound runs that much behind the picture; 0 starts as soon as one
+   device buffer is there.
    Returns -1 for a value that is not a number of milliseconds from 0 to 500. */
 static int prefill_blocks_for(const char *e) {
-    if (!e || !*e) return 4;
+    if (!e || !*e) return 10;
     char *end; double ms = strtod(e, &end);
     if (end == e || *end || !(ms >= 0) || ms > 500) return -1;
     return (int)ceil(ms / 5.0);
@@ -101,7 +102,7 @@ static int prefill_blocks(void) {   // read once before the device starts (audio
     static int blocks = -2;
     if (blocks == -2) {
         const char *e = getenv("TOTK_AUDIO_PREFILL_MS"); int b = prefill_blocks_for(e);
-        if (b < 0) { fprintf(stderr, "[totk-audio] 【红】TOTK_AUDIO_PREFILL_MS=%s is not 0..500 ms: using 20\n", e); b = 4; }
+        if (b < 0) { fprintf(stderr, "[totk-audio] 【红】TOTK_AUDIO_PREFILL_MS=%s is not 0..500 ms: using 50\n", e); b = 10; }
         fprintf(stderr, "[totk-audio] output starts after %d ms of queued audio (TOTK_AUDIO_PREFILL_MS%s)\n", b * 5, e && *e ? "" : ", default");
         blocks = b;
     }
@@ -119,12 +120,16 @@ static OSStatus pull(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
     }
     uint64_t prefill=(uint64_t)m->frame*(uint64_t)prefill_blocks();if(prefill<frames)prefill=frames;if(prefill>RING_FRAMES)prefill=RING_FRAMES;
     if(!m->ready){
-        /* prefill_blocks() 5-ms blocks (default four, 20 ms) of scheduling headroom for the producer.
-           A real underrun still counts and requires a fresh prefill. */
-        if(have<prefill){memset(out,0,(size_t)frames*2*sizeof(float));return noErr;}
-        m->ready=1;
+        /* prefill_blocks() 5-ms blocks (default ten, 50 ms) of scheduling headroom for the producer.
+           A real underrun still counts; the comeback then waits only resume_prefill (~20 ms, P1-1). */
+        uint64_t resume_prefill=(uint64_t)m->frame*4u;if(resume_prefill<(uint64_t)frames)resume_prefill=(uint64_t)frames;
+        uint64_t want=m->resume_mode?resume_prefill:prefill;
+        if(have<want){memset(out,0,(size_t)frames*2*sizeof(float));return noErr;}
+        m->ready=1;m->fade_in=1;
     }
-    uint64_t max_backlog = prefill + (uint64_t)m->frame * 6u;
+    uint64_t slack = (uint64_t)frames * 2u;
+    uint64_t min_slack = (uint64_t)m->frame * 16u; /* 80 ms */
+    uint64_t max_backlog = prefill + (slack > min_slack ? slack : min_slack);
     if (m->unit_ok && have > max_backlog) {
         rd = wr - prefill;
         have = prefill;
@@ -133,7 +138,9 @@ static OSStatus pull(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
     uint64_t nonzero=0;
     for (UInt32 i = 0; i < n; i++) { uint64_t k = (rd + i) % RING_FRAMES; out[2 * i] = m->ring[2 * k]; out[2 * i + 1] = m->ring[2 * k + 1];if(out[2*i]!=0 || out[2*i+1]!=0)nonzero++; }
     atomic_fetch_add(&m->callback_nonzero,nonzero);
-    if (n < frames) { memset(out + 2 * n, 0, (frames - n) * 2 * sizeof(float));atomic_fetch_add(&m->underruns,1);atomic_fetch_add(&m->missing_frames,frames-n);m->ready=0; }
+    if(m->fade_in){UInt32 fi=n<64?n:64;for(UInt32 i=0;i<fi;i++){float g=(float)(i+1)/(float)fi;out[2*i]*=g;out[2*i+1]*=g;}m->fade_in=0;}   /* P1-1: ramp into the refilled ring */
+    if (n < frames) { UInt32 fo=n<64?n:64;for(UInt32 j=0;j<fo;j++){float g=(float)(fo-1-j)/(float)fo;out[2*(n-fo+j)]*=g;out[2*(n-fo+j)+1]*=g;}   /* P1-1: soft fade-out instead of a hard cut */
+        memset(out + 2 * n, 0, (frames - n) * 2 * sizeof(float));atomic_fetch_add(&m->underruns,1);atomic_fetch_add(&m->missing_frames,frames-n);m->ready=0;m->resume_mode=1; }
     atomic_store_explicit(&m->rd, rd + n, memory_order_release);
     return noErr;
 }
@@ -715,6 +722,15 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
       if (m->level_frames >= (uint64_t)r->param.sample_rate * 5) {
           fprintf(stderr, "[totk-audio] output level: rms %.4f peak %.4f over %.1f s, underruns %llu, overruns %llu, missing frames %llu, callback frames %llu / nonzero %llu\n", sqrt(m->level_sum/(double)m->level_count),m->level_peak,
                   m->level_frames/(double)r->param.sample_rate,(unsigned long long)atomic_load(&m->underruns),(unsigned long long)atomic_load(&m->overruns),(unsigned long long)atomic_load(&m->missing_frames),(unsigned long long)atomic_load(&m->callback_frames),(unsigned long long)atomic_load(&m->callback_nonzero));
+          { /* P1-2: 同周期多打一行 [audio-stat] 落 vk_boot.log（hilog 首波会流控丢行）；extern 就地声明，先例 audio_renderer.c:460。 */
+            extern void au_hal_stat(uint64_t *cb_count, uint32_t *last_frames);   /* HAL 回调计数（ohos_stub.c），无渲染器两值返回 0 */
+            extern void audio_gap_stats_take(uint64_t *render_max_ns, uint64_t *req_max_ns);   /* 两路最大唤醒间隔 ns，取走即清零（audio_renderer.c） */
+            extern void vk_boot_logf(const char *fmt, ...);
+            uint64_t hal_cb,render_gap_ns,req_gap_ns,un=atomic_load(&m->underruns),ov=atomic_load(&m->overruns),mi=atomic_load(&m->missing_frames);uint32_t hal_frames;double rms=sqrt(m->level_sum/(double)m->level_count);
+            au_hal_stat(&hal_cb,&hal_frames);audio_gap_stats_take(&render_gap_ns,&req_gap_ns);   /* take 只在此处调：窗口=本 5 s 周期，无数据两值=0 */
+            vk_boot_logf("[audio-stat] hal_cb=%llu hal_frames=%u underruns=%llu(+%llu) overruns=%llu(+%llu) missing=%llu(+%llu) render_max_ms=%.1f req_max_ms=%.1f rms=%.4f",
+                         (unsigned long long)hal_cb,hal_frames,(unsigned long long)un,(unsigned long long)(un-m->underruns_prev),(unsigned long long)ov,(unsigned long long)(ov-m->overruns_prev),(unsigned long long)mi,(unsigned long long)(mi-m->missing_prev),render_gap_ns/1e6,req_gap_ns/1e6,rms);
+            m->underruns_prev=un;m->overruns_prev=ov;m->missing_prev=mi; }
           m->level_sum=m->level_peak=0;m->level_count=m->level_frames=0;
       } }
     capture_copy(m,lr,frames);

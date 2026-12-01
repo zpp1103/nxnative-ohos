@@ -802,9 +802,11 @@ vkpool_t *vk_pool_of(uint64_t addr, uint64_t len) {
     return r;
 }
 uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE); }   // pools added or removed (gfx_vk_exec.c's descriptor set memo: vk_pool_of's results hold while it is unchanged)
+int g_pool_use_on;   // vk_pool_use counts: DM_VK_POOLSTAT asks for a listing (set by the first sync pass)
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     vkpool_t *p = vk_pool_of(addr, len ? len : 1);
     if (!p) return 0;
+    vk_pool_use(p);
     *buf = p->buf; *off = addr - p->lo + p->boff; return 1;
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
@@ -821,6 +823,27 @@ void vk_pool_set_flags(const void *mem, int flags) {
     pthread_rwlock_unlock(&g_pool_mu);
 }
 static uint64_t g_sync_bytes, g_sync_full;   // copied pools: bytes copied by the incremental sync, full copies
+static int g_poolstat = -1, g_poolstat_sub;   // DM_VK_POOLSTAT=<n>: the hot pools (copied whole) are listed every 600 submissions, and every n-th submission begins a read probe of them
+static int g_hot_min_blk, g_hot_min_pct;   // with g_hot_min_mb, read once by the first sync pass (the passes run on their own thread)
+// DM_VK_HOT_MIN_BLK / _PCT / _MB (default 16 / 50 / 2): a pool of _MB MB or more counts toward whole copies (hot_streak) only when a submission left at least so many dirty 64 KB blocks, or so many percent of the pool's.
+// 1 / 100 / any, or _MB above 16, is the old rule, any dirty block of any pool
+static uint64_t g_hot_min_mb;
+uint32_t vk_tex_linear_in(uint64_t lo, uint64_t hi, uint64_t *bytes);
+void vk_lin_stat(uint64_t *looks, uint64_t *copies, uint64_t *same);   // gfx_vk_tex.c (DM_VK_LINSTAT=1)
+static void poolstat_log(void) {   // under g_pool_mu (read): every pool copied whole in the period
+    int n = 0; uint64_t bytes = 0, used_hot = 0; uint64_t uses_all = 0; int used_n = 0;
+    for (int i = 0; i < g_npool; i++) { vkpool_t *p = &g_pool[i];
+        if (p->gpu_uses_stat) { uses_all += p->gpu_uses_stat; used_n++; }
+        if (!p->hot_copies) { p->gpu_uses_stat = 0; continue; }
+        n++; bytes += p->last_bytes; if (p->gpu_uses_stat) used_hot += p->last_bytes;
+        uint64_t lbytes = 0; uint32_t lin = vk_tex_linear_in((uint64_t)(uintptr_t)p->lo, (uint64_t)(uintptr_t)p->hi, &lbytes);
+        VKLOG("[poolstat] pool %d guest %#llx..%#llx (%.2f MB) nvn flags %#x: copied whole in %u of the last %d submissions, %.2f MB at the last sync, hot streak %u, cold check %u; read probe %u windows: pages faulted read by guest code %llu, by host code %llu, written by guest code %llu, by host code %llu; %u linear textures in it (%.2f MB); GPU-side buffer uses %llu",
+              i, (unsigned long long)(uintptr_t)p->lo, (unsigned long long)(uintptr_t)p->hi, (p->hi - p->lo) / 1048576.0, (unsigned)p->flags, p->hot_copies, g_poolstat_sub, p->last_bytes / 1048576.0, (unsigned)p->hot_streak, (unsigned)p->cold_check,
+              p->rp_n, (unsigned long long)p->rp_ld_g, (unsigned long long)p->rp_ld_h, (unsigned long long)p->rp_st_g, (unsigned long long)p->rp_st_h, lin, lbytes / 1048576.0, (unsigned long long)p->gpu_uses_stat);
+        p->hot_copies = 0; p->gpu_uses_stat = 0; }
+    uint64_t looks = 0, copies = 0, same = 0; vk_lin_stat(&looks, &copies, &same);
+    VKLOG("[poolstat] %d pools copied whole in the last %d submissions, %.2f MB a submission at the last sync; linear textures: %llu lookups, %llu copies recorded (%llu found their storage unchanged); 0 lookups: DM_VK_LINSTAT is off; GPU-side buffer uses: %d pools, %llu in all, hot pools with any: %.2f MB", n, g_poolstat_sub, bytes / 1048576.0, (unsigned long long)looks, (unsigned long long)copies, (unsigned long long)same, used_n, (unsigned long long)uses_all, used_hot / 1048576.0);
+    g_poolstat_sub = 0; }
 // Copied pools: the guest's bytes into the GPU copy. The first sync copies the whole pool; later ones copy only the 64 KB blocks with pages the CPU wrote since the last
 // sync (nvn_dirty's write-protect tracking: a block is protected again before it is copied, so a write during the copy is caught by the next sync). An 860 MB
 // pool copied whole at every submission (Unicorn Overlord on a Legion Y700 2023) ran at a few frames a second
@@ -835,10 +858,20 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
     uint64_t reason_count[4] = {0}, reason_bytes[4] = {0};
 #define SYNC_MEASURE(k, n, op) do { if (diag) { uint64_t t_ = mem_diag_ns(); op; ns[k] += mem_diag_ns() - t_; amount[k] += (n); } else { op; } } while (0)
     enum { BLK = 64 << 10 };
+    if (g_poolstat < 0) { const char *e = getenv("DM_VK_POOLSTAT"); g_poolstat = e ? atoi(e) : 0; }
+    if (!g_hot_min_blk) {   // the passes run on their own thread: read the knobs here, once
+        const char *b = getenv("DM_VK_HOT_MIN_BLK"), *c = getenv("DM_VK_HOT_MIN_PCT"), *m = getenv("DM_VK_HOT_MIN_MB");
+        g_hot_min_blk = b ? atoi(b) : 16; g_hot_min_pct = c ? atoi(c) : 50; g_hot_min_mb = (uint64_t)(m ? atoll(m) : 2) << 20; g_pool_use_on = g_poolstat > 0;
+    }
+    int probe_on = g_poolstat > 0; if (probe_on) nvn_dirty_probe_end();   // the read probe's window (the time of one submission) is over
     pthread_rwlock_rdlock(&g_pool_mu);
+    g_poolstat_sub++;
     for (int i = 0; i < g_npool; i++) {
         vkpool_t *p = &g_pool[i]; if (!p->shadow) continue;
-        uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo, st = nvn_dirty_now();
+        uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo, st = nvn_dirty_now(); p->last_bytes = 0;
+        if (p->rp_on) {   // probed since the sync before: what the CPU touched, then its pages are writable again (stamped as written)
+            uint32_t c[4]; nvn_dirty_probe_stats(p->span, lo, size, c); p->rp_ld_g += c[0]; p->rp_ld_h += c[1]; p->rp_st_g += c[2]; p->rp_st_h += c[3]; p->rp_n++; p->rp_on = 0; nvn_dirty_release(lo, size); }
+        p->gpu_uses_stat += __atomic_exchange_n(&p->gpu_uses, 0, __ATOMIC_RELAXED);   // DM_VK_POOLSTAT: the buffers of the pool given to the GPU since the last pass
         if (!p->span && (p->span = nvn_dirty_span(lo, size))) p->synced = 0;   // tracked only now (nvnMemoryPoolInitialize registers the range after the pool): copied whole once more, protected
         if (!p->span) {
             // Untracked copied pool (OHOS default when dirty-page mprotect is disabled): write-only copy into GPU shadow;
@@ -846,7 +879,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             if (diag) { reason_count[1]++; reason_bytes[1] += size; }
             SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size));
             pool_cache_sync(p, 0, 0, size);
-            g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st;
+            g_sync_bytes += size; g_sync_full++; p->last_bytes += size; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st;
             continue;
         }
         if (!p->synced) {   // first sync of a tracked pool (no baseline malloc/readback: pools_copy_back uses exact s->gw[] ranges)
@@ -854,14 +887,14 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             SYNC_MEASURE(1, size, nvn_dirty_protect(lo, size));
             SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size));
             pool_cache_sync(p, 0, 0, size);
-            g_sync_bytes += size; g_sync_full++; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
+            g_sync_bytes += size; g_sync_full++; p->last_bytes += size; p->synced = 1; p->baseline_complete = 0; p->stamp0 = p->stamp = st; continue; }
         // Tier-2 hot-pool adaptive sync: dynamic per-frame ring buffers (<= 16 MB, dirtied 3+ consecutive
         // submits) stay writable instead of churning 1,600+ SIGSEGV + mprotect faults every frame.
         if (p->hot_streak >= 3) {
             if (++p->cold_check < 300) {
                 SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size));
                 pool_cache_sync(p, 0, 0, size);
-                g_sync_bytes += size;
+                g_sync_bytes += size; p->last_bytes += size; p->hot_copies++;
                 p->baseline_complete = 0; p->stamp0 = p->stamp; p->stamp = st;
                 continue;
             }
@@ -869,7 +902,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             SYNC_MEASURE(1, size, nvn_dirty_protect(lo, size));
             SYNC_MEASURE(2, size, memcpy(p->shadow, lo, size));
             pool_cache_sync(p, 0, 0, size);
-            g_sync_bytes += size;
+            g_sync_bytes += size; p->last_bytes += size; p->hot_copies++;
             p->baseline_complete = 0; p->stamp0 = p->stamp; p->stamp = st;
             continue;
         }
@@ -882,12 +915,15 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             if (!nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) continue;
             ndirty++;
             SYNC_MEASURE(1, n, nvn_dirty_protect(lo + off, n));
-            SYNC_MEASURE(2, n, memcpy(p->shadow + off, lo + off, n)); g_sync_bytes += n;
+            SYNC_MEASURE(2, n, memcpy(p->shadow + off, lo + off, n)); g_sync_bytes += n; p->last_bytes += n;
             if (off < first) first = off; last = off + n;
         }
         if (diag) { ns[0] += mem_diag_ns() - scan_start - (ns[1] + ns[2] + ns[3] - work_start); amount[0] += size; }
         if (last) pool_cache_sync(p, 0, first, last);
-        if (ndirty > 0 && size <= (16ull << 20)) {
+        // Whole copies only for a big pool a submission really rewrites (DM_VK_HOT_MIN_*): Super Mario Odyssey's 8 and 4 MB pools, 20 MB copied whole for 0.4 MB written, stay with their dirty blocks.
+        // A smaller pool goes on as before, any dirty block: written a page or two a submission, it would only trade its whole copy for as many faults on the game thread
+        int hot = size < g_hot_min_mb ? ndirty > 0 : ndirty >= g_hot_min_blk || ndirty * 100 >= (uint64_t)g_hot_min_pct * ((size + BLK - 1) / BLK);
+        if (hot && size <= (16ull << 20)) {
             if (++p->hot_streak >= 3) { nvn_dirty_release(lo, size); p->cold_check = 0; }
         } else {
             p->hot_streak = 0;
@@ -895,11 +931,15 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
         p->baseline_complete = 0;
         p->stamp0 = p->stamp; p->stamp = st;
     }
+    if (probe_on && g_poolstat_sub % g_poolstat == 0)   // a read probe begins: the hot pools' pages are PROT_NONE until the next sync (this sync's copies are done)
+        for (int i = 0; i < g_npool; i++) { vkpool_t *p = &g_pool[i];
+            if (p->shadow && p->span && p->synced && p->hot_streak >= 3) { nvn_dirty_probe_none(p->span, (const void *)(uintptr_t)p->lo, p->hi - p->lo); p->rp_on = 1; } }
     pthread_rwlock_unlock(&g_pool_mu);
     if (diag) for (unsigned k = 0; k < 4; k++) mem_diag_note(6 + k, mem_diag_ns() - ns[k], amount[k]);
     if (diag) mem_diag_baselines(reason_count, reason_bytes);
 #undef SYNC_MEASURE
-    static uint64_t n, last; if (++n % 600 == 0) { VKLOG("copied pools: %.1f MB synced in the last 600 submissions (%.2f MB each), %llu full copies so far", (g_sync_bytes - last) / 1048576.0, (g_sync_bytes - last) / 600.0 / 1048576.0, (unsigned long long)g_sync_full); last = g_sync_bytes; }
+    static uint64_t n, last; if (++n % 600 == 0) { VKLOG("copied pools: %.1f MB synced in the last 600 submissions (%.2f MB each), %llu full copies so far", (g_sync_bytes - last) / 1048576.0, (g_sync_bytes - last) / 600.0 / 1048576.0, (unsigned long long)g_sync_full); last = g_sync_bytes;
+        if (g_poolstat > 0) poolstat_log(); }
 }
 // Copied pools after a submission: merge GPU changes against their baseline, preserving independent CPU writes made after the sync. Never-synced pools are left alone.
 // A CPU-uncached pool (vk_pool_set_flags) takes back only the ranges the submission's GPU writes covered (sub_gpu_wrote):
@@ -931,6 +971,9 @@ struct vksub {
     scratch_blk *blk; int nblk, capblk;
     VkDescriptorPool *dp; int ndp, capdp, dp_cur;
     uint32_t dp_used[9], dp_sets; int dp_counted; int no_ts;   // what pool dp_cur has given out (vk_alloc_set)
+    // DM_VK_PREP: the prep thread's own, in the same slot (gfx_vk_exec.c g_prep_thread): its scratch blocks and the descriptor pools its sets come from
+    scratch_blk *blkw; int nblkw, capblkw;
+    VkDescriptorPool *dpw; int ndpw, capdpw, dpw_cur; uint32_t dpw_used[9], dpw_sets; int dpw_counted;
     dfree_t *df; int ndf, capdf;
     post_op *post; int npost, cappost;
     struct { uint64_t lo, hi; } gw[64]; int ngw, readback_ranges;   // GPU writes into pool memory in this submission (sub_gpu_wrote), for pools_copy_back: nearby ones merged, and once full each joins the nearest
@@ -1103,17 +1146,22 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
     for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
+    for (int i = 0; i < s->nblkw; i++) s->blkw[i].used = 0;   // the prep thread's (DM_VK_PREP)
+    for (int i = 0; i < s->ndpw; i++) vkResetDescriptorPool(V.dev, s->dpw[i], 0);
+    s->dpw_cur = 0; s->dpw_counted = -1;
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
     // command memory and map it again as the next submission grew (ioctl, mmap and munmap): in Xenoblade Chronicles 3's battles the submission's start took 21%
     // of the replay thread, now 9%, and frames went from about 42 to 38 ms
 }
-static vksub_t *cur(void) { if (g_cur < 0) die("[vk] no open submission"); return &g_slot[g_cur]; }
+extern int pthread_getname_np(pthread_t, char *, size_t);   // OHOS musl declares it only under _GNU_SOURCE (as dm.h does for pthread_setname_np)
+static vksub_t *cur(void) { if (g_cur < 0) { char nm[32] = "?"; pthread_getname_np(pthread_self(), nm, sizeof nm); die("[vk] no open submission (thread %s)", nm); } return &g_slot[g_cur]; }
 int vk_sub_open(void) { return g_cur >= 0; }
 // A long submission is recorded into several command buffers, submitted together in order: Adreno's driver refuses a command buffer past some size at
 // vkEndCommandBuffer (VK_ERROR_OUT_OF_HOST_MEMORY), which NEO's handheld frames reached at about the 712th draw. The caller has ended the render pass.
 static void vk_cmd_split_(void);
 static void pools_readback_barrier(VkCommandBuffer cb);
 static void pool_sync_async_wait(void);
+void vk_prep_wait(void);   // gfx_vk_exec.c (DM_VK_PREP): the prep thread is through with the open submission
 void vk_cmd_split(void) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vk_cmd_split_(); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[6] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } }
 static void vk_cmd_split_(void) {
@@ -1154,14 +1202,18 @@ VkCommandBuffer vk_upload_cmd(void) {
     if (!s->up_used) { VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}; VKCHK(vkBeginCommandBuffer(s->up, &bi)); s->up_used = 1; g_up_gen++; }
     return s->up;
 }
+extern __thread int g_prep_thread;   // gfx_vk_exec.c: 1 on the prep thread (DM_VK_PREP)
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
     vksub_t *s = cur(); if (!align) align = 16;
-    for (int i = 0; i < s->nblk; i++) {
-        scratch_blk *b = &s->blk[i]; VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
+    scratch_blk **list = &s->blk; int *cnt = &s->nblk, *cap = &s->capblk;   // the prep thread's scratch is a list of blocks of its own (g_prep_thread)
+    if (g_prep_thread) { list = &s->blkw; cnt = &s->nblkw; cap = &s->capblkw; }
+    scratch_blk *blocks = *list;
+    for (int i = 0; i < *cnt; i++) {
+        scratch_blk *b = &blocks[i]; VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
         if (o + n <= b->size) { b->used = o + n; *buf = b->b; *off = o; return b->p + o; }
     }
-    if (s->nblk == s->capblk) { s->capblk = s->capblk ? 2 * s->capblk : 8; s->blk = realloc(s->blk, s->capblk * sizeof *s->blk); }
-    scratch_blk *b = &s->blk[s->nblk++]; memset(b, 0, sizeof *b);
+    if (*cnt == *cap) { *cap = *cap ? 2 * *cap : 8; *list = blocks = realloc(*list, (size_t)*cap * sizeof *blocks); }
+    scratch_blk *b = &blocks[(*cnt)++]; memset(b, 0, sizeof *b);
     static VkDeviceSize blk = 0; if (!blk) { const char *e = getenv("DM_VK_SCRATCH_MB"); blk = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) << 20 : SCRATCH_BLOCK; }
     b->size = n > blk ? (n + 0xffff) & ~0xffffull : blk;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, b->size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
@@ -1249,26 +1301,29 @@ void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding
     pthread_mutex_lock(&g_dsl_mu); uint32_t *old = nvn_hm_put(&g_dsl_need, &l, need); pthread_mutex_unlock(&g_dsl_mu);
     free(old);   // (a non-dispatchable handle may be the same value for two identical layouts: the counts are the same, the older array goes)
 }
+// The prep thread's sets (DM_VK_PREP, g_prep_thread) come from pools of its own in the slot: the replay thread's are taken while it records
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
     vksub_t *s = cur();
+    VkDescriptorPool **dp = &s->dp; int *ndp = &s->ndp, *capdp = &s->capdp, *curp = &s->dp_cur; uint32_t *used = s->dp_used, *nsets = &s->dp_sets; int *counted = &s->dp_counted;
+    if (g_prep_thread) { dp = &s->dpw; ndp = &s->ndpw; capdp = &s->capdpw; curp = &s->dpw_cur; used = s->dpw_used; nsets = &s->dpw_sets; counted = &s->dpw_counted; }
     pthread_mutex_lock(&g_dsl_mu); const uint32_t *need = nvn_hm_get(&g_dsl_need, &l); pthread_mutex_unlock(&g_dsl_mu);
     for (;;) {
-        if (s->dp_cur == s->ndp) {
+        if (*curp == *ndp) {
             VkDescriptorPoolSize sz[9]; uint32_t nz = 0;
             for (int t = 0; t < 9; t++) if (DP_CAP[t]) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, DP_CAP[t]};
             VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, DP_SETS, nz, sz};
-            if (s->ndp == s->capdp) { s->capdp = s->capdp ? 2 * s->capdp : 4; s->dp = realloc(s->dp, s->capdp * sizeof *s->dp); }
-            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &s->dp[s->ndp++]));
+            if (*ndp == *capdp) { *capdp = *capdp ? 2 * *capdp : 4; *dp = realloc(*dp, (size_t)*capdp * sizeof **dp); }
+            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &(*dp)[(*ndp)++]));
         }
-        if (s->dp_cur != s->dp_counted) { memset(s->dp_used, 0, sizeof s->dp_used); s->dp_sets = 0; s->dp_counted = s->dp_cur; }
-        int fits = s->dp_sets < DP_SETS;
-        if (need) for (int t = 0; t < 9 && fits; t++) if (need[t] && s->dp_used[t] + need[t] > DP_CAP[t]) fits = 0;
-        if (!fits) { s->dp_cur++; continue; }
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, s->dp[s->dp_cur], 1, &l};
+        if (*curp != *counted) { memset(used, 0, 9 * sizeof *used); *nsets = 0; *counted = *curp; }
+        int fits = *nsets < DP_SETS;
+        if (need) for (int t = 0; t < 9 && fits; t++) if (need[t] && used[t] + need[t] > DP_CAP[t]) fits = 0;
+        if (!fits) { (*curp)++; continue; }
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, (*dp)[*curp], 1, &l};
         VkDescriptorSet set; VkResult r = vkAllocateDescriptorSets(V.dev, &ai, &set);
-        if (r == VK_SUCCESS) { s->dp_sets++; if (need) for (int t = 0; t < 9; t++) s->dp_used[t] += need[t]; return set; }
+        if (r == VK_SUCCESS) { (*nsets)++; if (need) for (int t = 0; t < 9; t++) used[t] += need[t]; return set; }
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) die("[vk] vkAllocateDescriptorSets: %d", r);
-        s->dp_cur++;
+        (*curp)++;
     }
 }
 
@@ -1494,6 +1549,7 @@ int vk_gpu_pending(uint64_t a, uint64_t n) {
 }
 // what a GPU read of [a, a + n) sees at this point of the command stream, into dst (memory, then the deferred updates in order)
 void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst) {
+    if (g_prep_thread) { memcpy(dst, (const void *)(uintptr_t)a, n); return; }   // none of the replay thread's lists is read on the prep thread
     if (vk_gpu_pending(a, n)) { static int k; g_ubd_racy++; if (k < 20) { k++; int cov = 0; for (int i = 0; i < g_nubd; i++) if (g_ubd[i].lo <= a && a + n <= g_ubd[i].hi) cov = 1;
         VKLOG("[RED] a CPU read of %#llx +%llu (%s) overlaps a GPU write not known to be complete", (unsigned long long)a, (unsigned long long)n, cov ? "covered by a deferred update" : "partly from memory"); } }
     memcpy(dst, (const void *)(uintptr_t)a, n);
@@ -1505,7 +1561,7 @@ void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst) {
 }
 // a uniform binding [a, a + n) that deferred updates overlap: its shadow (0 when none overlaps). Shadows are kept per (address, size) until the next update.
 int vk_ubd_shadow(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
-    if (!g_nubd || !vk_ubd_overlaps(a, n)) return 0;   // (a binding no deferred update touches reads memory on the GPU, after the in-flight copies: no shadow needed)
+    if (!g_nubd || !vk_ubd_overlaps(a, n) || g_prep_thread) return 0;   // (a binding no deferred update touches reads memory on the GPU, after the in-flight copies: no shadow needed; the prep thread defers none and binds no shadow)
     enum { NC = 64 }; static struct { uint64_t a, n, gen; VkBuffer b; VkDeviceSize o; } c[NC];
     unsigned k = (unsigned)((a ^ n * 0x9E3779B97F4A7C15ull) >> 6) % NC;
     extern int g_x_noshc; if (c[k].a == a && c[k].n == n && c[k].gen == g_ubd_gen && !g_x_noshc) { *buf = c[k].b; *off = c[k].o; return 1; }
@@ -1588,6 +1644,7 @@ uint64_t mtl_sub_commit(void) {
     int sp = sub_prof_on(); uint64_t spt0 = sp ? mem_diag_ns() : 0;
     extern int g_prof_on; struct timespec prof0, prof1; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &prof0);
     vksub_t *s = cur();
+    vk_prep_wait();   // the prep thread is through with the submission (DM_VK_PREP)
     pool_sync_async_wait();
     vk_end_pass_land();
     pools_readback_barrier(s->main);

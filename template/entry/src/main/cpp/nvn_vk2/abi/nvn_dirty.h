@@ -19,3 +19,6 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative: number of page faults triggered by game writes, number of pages unprotected before host writes
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations
+void nvn_dirty_probe_none(const void *span, const void *addr, size_t len);   // The read probe (gfx_vk_core.c DM_VK_POOLSTAT): the covered pages PROT_NONE until released
+void nvn_dirty_probe_end(void);                                            // The probe's window is closed (faults are no longer counted)
+void nvn_dirty_probe_stats(const void *span, const void *addr, size_t len, uint32_t out[4]);   // The range's faults in the window: pages read by guest / host code, written by guest / host code (reset)
