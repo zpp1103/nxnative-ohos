@@ -36,20 +36,55 @@ import threading
 import time
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]              # switch2hos/（历史布局；NXN 下方已自纠）
-NXN = Path(__file__).resolve().parents[1]               # nxnative-ohos 仓根（scripts/ 的上一级，新旧布局都成立）
-NXNATIVE = REPO / "infra" / "nxnative"                  # 只读：提取/重写工具链
-DM_TOOLS = NXNATIVE / "dm" / "tools"
+NXN = Path(__file__).resolve().parents[1]               # nxnative-ohos 仓根（scripts/ 的上一级）
 
 _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:                       # 供任何 cwd / import 方式下找到同目录模块
     sys.path.insert(0, str(_SCRIPTS))
 import deveco_toolchain                                 # noqa: E402（P2-1 跨平台工具链探测）
 
-DEFAULT_KEYS = "E:/Yuzu/user/keys/prod.keys"            # PROJECT_ENV.md 记载的本机 keys 位置
+DM_TOOLS: Path | None = None                            # 运行期由 resolve_dm_tools() 填充
 
 PROGRESS = False
 FAILED = None                                           # fail 事件的 stage，供 finally 兜底
+
+
+def resolve_dm_tools(cli_dir: str | None = None) -> Path:
+    """定位 nxnative 的 dm/tools 目录（含 patch_nso.py / nx_extract）。
+
+    优先级：--nxnative-dir > 环境变量 NXNATIVE_DM_TOOLS / NXNATIVE_DIR > 常见兄弟目录自动探测。
+    找不到时以退出码 2 给出明确引导，不再硬编码旧仓库路径。
+    """
+    raw_candidates = []
+    if cli_dir:
+        raw_candidates.append(("CLI --nxnative-dir", Path(cli_dir)))
+    else:
+        for env_name in ("NXNATIVE_DM_TOOLS", "NXNATIVE_DIR"):
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                raw_candidates.append((f"环境变量 {env_name}", Path(val)))
+        parent = NXN.parent
+        raw_candidates.extend([
+            ("同级目录 ../nxnative", parent / "nxnative"),
+            ("同级目录 ../nxnative-harmony/nxnative", parent / "nxnative-harmony" / "nxnative"),
+            ("同级目录 ../switch2hos/nxnative-harmony/nxnative", parent / "switch2hos" / "nxnative-harmony" / "nxnative"),
+            ("同级目录 ../switch2hos/infra/nxnative", parent / "switch2hos" / "infra" / "nxnative"),
+        ])
+
+    for label, base in raw_candidates:
+        base = base.expanduser().resolve()
+        for cand in (base / "dm" / "tools", base):
+            if (cand / "patch_nso.py").is_file():
+                return cand
+        if cli_dir:
+            die(f"{label} 下找不到 dm/tools/patch_nso.py：{base}", 2)
+
+    die(
+        "未找到 nxnative 转译工具链（dm/tools/patch_nso.py）。\n"
+        "请通过 --nxnative-dir <路径> 或环境变量 NXNATIVE_DIR / NXNATIVE_DM_TOOLS 指定。\n"
+        "Missing nxnative dm/tools (patch_nso.py). Pass --nxnative-dir or set NXNATIVE_DIR.",
+        2,
+    )
 
 
 # ---------------------------------------------------------------- progress ----
@@ -528,8 +563,9 @@ def main():
     global PROGRESS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("nsp", help="NSP 文件夹（一个游戏）或本体 NSP 文件路径")
-    ap.add_argument("-k", "--keys", default=os.environ.get("NX_PROD_KEYS", DEFAULT_KEYS),
-                    help=f"prod.keys（缺省 $NX_PROD_KEYS 或 {DEFAULT_KEYS}）")
+    ap.add_argument("-k", "--keys", default=os.environ.get("NX_PROD_KEYS", ""),
+                    help="prod.keys 路径（缺省读取环境变量 $NX_PROD_KEYS）")
+    ap.add_argument("--nxnative-dir", help="nxnative 仓库或 dm/tools 目录（缺省读取 $NXNATIVE_DIR / $NXNATIVE_DM_TOOLS 或自动探测同级目录）")
     ap.add_argument("--update", help="更新 NSP 显式路径（缺省取文件夹内版本号最高者）")
     ap.add_argument("--archive-root", default=str(NXN / "games"),
                     help="档案根目录（缺省 nxnative-ohos/games；测试 survey/new_game 时指到空目录）")
@@ -565,7 +601,12 @@ def main():
     else:
         args.toolchain = None
 
-    keys = Path(args.keys)
+    global DM_TOOLS
+    DM_TOOLS = resolve_dm_tools(args.nxnative_dir)
+
+    if not args.keys:
+        die("未指定 prod.keys（请通过 -k / --keys 或环境变量 NX_PROD_KEYS 提供）", 2)
+    keys = Path(args.keys).expanduser()
     if not keys.is_file():
         die(f"prod.keys 不存在：{keys}（-k 指定）")
     t0 = time.time()

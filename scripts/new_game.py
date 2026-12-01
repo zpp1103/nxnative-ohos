@@ -10,17 +10,20 @@
      - 已有档案目录则拒绝（--force 覆盖），不误伤既有档案
 
 用法：
-  python scripts/new_game.py "<NSP 文件夹>" -k E:/Yuzu/user/keys/prod.keys [--update <upd.nsp>]
+  python scripts/new_game.py "<NSP 文件夹>" -k <prod.keys> [--update <upd.nsp>] [--nxnative-dir <路径>]
 """
 import argparse
+import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_hap_from_nsp import (NXN, DEFAULT_KEYS, DM_TOOLS, exefs_modules, build_id,
-                                scan_nsps, run_logged, ensure_nx_extract)  # noqa: E402
+import build_hap_from_nsp as bhn                          # noqa: E402
+from build_hap_from_nsp import (NXN, exefs_modules, build_id,
+                                scan_nsps, run_logged, ensure_nx_extract,
+                                resolve_dm_tools)       # noqa: E402
 
 ROMFS_TOPS = 12                                          # survey 里列出的顶层目录数
 
@@ -74,13 +77,18 @@ def draft_game_tsv(tid, name, disp, ver, mods, bid, marker, vol_gib):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("nsp", help="NSP 文件夹（一个游戏）或本体 NSP 文件路径")
-    ap.add_argument("-k", "--keys", default=DEFAULT_KEYS, help=f"prod.keys（缺省 {DEFAULT_KEYS}）")
+    ap.add_argument("-k", "--keys", default=os.environ.get("NX_PROD_KEYS", ""),
+                    help="prod.keys路径（缺省读取环境变量 $NX_PROD_KEYS）")
+    ap.add_argument("--nxnative-dir", help="nxnative 仓库或 dm/tools 目录（缺省读取 $NXNATIVE_DIR / $NXNATIVE_DM_TOOLS 或自动探测同级目录）")
     ap.add_argument("--update", help="更新 NSP 显式路径（缺省取文件夹内版本号最高者）")
     ap.add_argument("--out", default=str(NXN / "games"), help="档案根目录（缺省 nxnative-ohos/games）")
     ap.add_argument("--force", action="store_true", help="档案目录已存在时覆盖重建")
     args = ap.parse_args()
 
-    keys = Path(args.keys)
+    bhn.DM_TOOLS = resolve_dm_tools(args.nxnative_dir)
+    if not args.keys:
+        sys.exit("未指定 prod.keys（请通过 -k / --keys 或环境变量 NX_PROD_KEYS 提供）")
+    keys = Path(args.keys).expanduser()
     if not keys.is_file():
         sys.exit(f"prod.keys 不存在：{keys}")
 
@@ -110,7 +118,7 @@ def main():
         print(f"[survey] 沿用 {ex}")
 
     # 事实收集
-    sys.path.insert(0, str(DM_TOOLS))
+    sys.path.insert(0, str(bhn.DM_TOOLS))
     import nacp as nacp_mod
     nc = ex / "control.nacp"
     name = nacp_mod.name(nc) if nc.is_file() else tid

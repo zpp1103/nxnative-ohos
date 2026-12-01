@@ -12,7 +12,7 @@
 |---|---|
 | `template/` | 鸿蒙宿主模板工程：ArkTS 前端壳 + platform HLE 层 + `nvn_vk2` Vulkan 图形后端。游戏 id、标题、版本等全部走占位符，模板代码不硬编码任何游戏 |
 | `games/` | 每游戏档案：`game.tsv` 键表（内存布局/呈现行为/资源策略）+ 补丁与着色器组。**一切游戏差异只允许写在这里** |
-| `tools/` + `scripts/` | 离线转译与构建工具：NSP→HAP 一键构建、新游戏建档、符号缺口扫描、合规自查 `tools/check_public.py` |
+| `tools/` + `scripts/` | 离线转译与构建工具：NSP→HAP 一键构建、新游戏建档、符号缺口扫描、shader unit 映射补齐（`add_shader_units.py`）、合规自查 `tools/check_public.py` |
 | `docs/` | 移植标准流程（SOP）与键表契约说明 |
 
 架构铁律：**everything game-specific belongs in `games/<titleID>/`**——代码读档案，不为某个游戏写死分支。
